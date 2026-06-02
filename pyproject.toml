@@ -11,7 +11,8 @@ dependencies = [
     "pyyaml",
     "pandas",
     "numpy",
-    "scipy"
+    "scipy",
+    "openpyxl"
 ]
 
 [project.scripts]

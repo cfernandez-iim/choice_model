@@ -26,3 +26,35 @@ vot_multipliers:
   HVB: 5
 max_VC: [1.2,1.2,1.2,1.2]
 hov_percentage: [0.02,0.03,0.04,0.05]
+vot_elasticity: 1
+growth_elasticity: 1
+induction: 1.12
+induction_year: 2032
+min_toll: 0.5
+hourly: True
+hour_to_period:
+    0: "Night"
+    1: "Night"
+    2: "Night"
+    3: "Night"
+    4: "Night"
+    5: "Night"
+    6: "AM-Early"
+    7: "AM-Peak"
+    8: "AM-Peak"
+    9: "AM-Shoulder"
+    10: "MD"
+    11: "MD"
+    12: "MD"
+    13: "MD"
+    14: "MD"
+    15: "PM-Shoulder"
+    16: "PM-Peak"
+    17: "PM-Peak"
+    18: "PM-Peak"
+    19: "PM-Late"
+    20: "PM-Late"
+    21: "PM-Late"
+    22: "Night"
+    23: "Night"
+ETC_discount: 0.15

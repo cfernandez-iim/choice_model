@@ -6,7 +6,11 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from IIM_core_model.utils.params_loading import expand_beta_by_year, initialize_seg_params
+from IIM_core_model.utils.params_loading import (
+    expand_beta_by_year,
+    initialize_inputs,
+    initialize_seg_params,
+)
 
 BETA_INITIAL = {
     "Period": ["AM", "MD", "PM", "NT"],
@@ -104,3 +108,115 @@ class TestInitializeSegParams:
     def test_missing_file_raises(self):
         with pytest.raises(FileNotFoundError):
             initialize_seg_params("nonexistent_file.xlsx")
+
+
+class TestInitializeInputs:
+    def _make_workbook(self, sheets: dict) -> str:
+        f = tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False)
+        f.close()
+        with pd.ExcelWriter(f.name) as writer:
+            for name, df in sheets.items():
+                df.to_excel(writer, sheet_name=name, index=False)
+        return f.name
+
+    def _sample_sheets(self) -> dict:
+        return {
+            "supression": pd.DataFrame(
+                {"Unnamed: 0": ["Night", "AM-Peak"], 2025: [0.9, 1.2], 2050: [1.0, 1.6]}
+            ),
+            "measured_speed": pd.DataFrame(
+                {"Unnamed: 0": [0, 1], "1NB": [59.1, 59.2], "1SB": [57.0, 58.6]}
+            ),
+            "growth_LV": pd.DataFrame(
+                {"SegmentMapped": ["S1", "S2"], 2026: [0.018, 0.025], 2027: [0.018, 0.025]}
+            ),
+            "growth_HV": pd.DataFrame(
+                {
+                    "Unnamed: 0": [0, 2],
+                    "SegmentMapped": ["S1", "S2"],
+                    2026: [0.022, 0.022],
+                    2027: [0.022, 0.022],
+                }
+            ),
+            "counts": pd.DataFrame(
+                {
+                    "Segment": ["S1", "S1"],
+                    "Direction": ["SB", "NB"],
+                    "Class": ["Lights", "Lights"],
+                    "AADT": [77419.5, 86088.2],
+                    0: [1173.4, 906.3],
+                }
+            ),
+        }
+
+    def test_returns_dict_of_dataframes(self):
+        path = self._make_workbook(self._sample_sheets())
+        try:
+            result = initialize_inputs(path)
+            assert isinstance(result, dict)
+            assert all(isinstance(df, pd.DataFrame) for df in result.values())
+        finally:
+            os.unlink(path)
+
+    def test_expected_keys(self):
+        path = self._make_workbook(self._sample_sheets())
+        try:
+            result = initialize_inputs(path)
+            assert set(result.keys()) == {
+                "suppression",
+                "measured_speed",
+                "growth_LV",
+                "growth_HV",
+                "counts",
+            }
+        finally:
+            os.unlink(path)
+
+    def test_supression_sheet_renamed_and_period_column(self):
+        path = self._make_workbook(self._sample_sheets())
+        try:
+            result = initialize_inputs(path)
+            assert "suppression" in result
+            assert "supression" not in result
+            assert result["suppression"].columns[0] == "Period"
+            assert result["suppression"]["Period"].tolist() == ["Night", "AM-Peak"]
+        finally:
+            os.unlink(path)
+
+    def test_measured_speed_hour_column(self):
+        path = self._make_workbook(self._sample_sheets())
+        try:
+            result = initialize_inputs(path)
+            assert result["measured_speed"].columns[0] == "Hour"
+            assert result["measured_speed"]["Hour"].tolist() == [0, 1]
+        finally:
+            os.unlink(path)
+
+    def test_growth_hv_drops_stray_index_column(self):
+        path = self._make_workbook(self._sample_sheets())
+        try:
+            result = initialize_inputs(path)
+            cols = list(result["growth_HV"].columns)
+            assert not any(str(c).startswith("Unnamed") for c in cols)
+            assert cols[0] == "SegmentMapped"
+            # LV and HV should align to the same width after cleaning.
+            assert result["growth_HV"].shape[1] == result["growth_LV"].shape[1]
+        finally:
+            os.unlink(path)
+
+    def test_counts_sheet_unchanged(self):
+        path = self._make_workbook(self._sample_sheets())
+        try:
+            result = initialize_inputs(path)
+            assert list(result["counts"].columns)[:4] == [
+                "Segment",
+                "Direction",
+                "Class",
+                "AADT",
+            ]
+        finally:
+            os.unlink(path)
+
+    def test_missing_file_raises(self):
+        with pytest.raises(FileNotFoundError):
+            initialize_inputs("nonexistent_inputs.xlsx")
