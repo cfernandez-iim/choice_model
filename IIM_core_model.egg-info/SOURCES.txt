@@ -9,6 +9,10 @@ IIM_core_model.egg-info/entry_points.txt
 IIM_core_model.egg-info/requires.txt
 IIM_core_model.egg-info/top_level.txt
 IIM_core_model/utils/__init__.py
+IIM_core_model/utils/cf_and_pcef.py
 IIM_core_model/utils/example.py
+IIM_core_model/utils/logger.py
 IIM_core_model/utils/params_loading.py
 IIM_core_model/utils/processing_functions.py
+tests/__init__.py
+tests/test_params_loading.py

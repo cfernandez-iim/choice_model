@@ -1,6 +1,8 @@
 input_file: './assets/inputs.xlsx'
 segment_file: './assets/seg_params.xlsx'
-subproducts_folder: './subproducts'
-time_periods: ["Night", "AM-Early", "AM-Peak", "AM-Shoulder", "MD", "PM-Shoulder", "PM-Peak", "PM-Peak"]
+pce_factor_file: './subproducts/pce_factors.csv'
+cf_file: './subproducts/capacity_factors.csv'
+time_periods: ["Night", "AM-Early", "AM-Peak", "AM-Shoulder", "MD", "PM-Shoulder", "PM-Peak", "PM-Late"]
+project_name: "I-24"
 
 

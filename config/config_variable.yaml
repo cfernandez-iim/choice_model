@@ -1,11 +1,16 @@
+logger_level: 0
+speed_curve_limit: 10
+pce_factor_bounds: [0.9,1.1]
+cf_bounds: [0.8,1.2]
 years: [2025,2032,2040,2050]
 vot_growth: 1.015
-beta_tamplate:
+beta_template:
   Period: ["AM", "MD", "PM", "NT"]
   1: [4.155, 4.136, 4.135, 4.103]
   2: [0.715, 0.708, 0.592, 0.708]
-soft_cap: 3.66
-cap_growth: 1.01
+soft_cap: 1.6
+hard_cap: 3.2
+cap_growth: 0.02
 pce_multipliers:
   LV: 1
   MVA: 3
@@ -20,18 +25,20 @@ toll_multipliers:
   HVB: 5
 vot_multipliers:
   LV: 1
-  MVA: 5
-  MVB: 5
-  HVA: 5
+  MVA: 2.5
+  MVB: 3.5
+  HVA: 6
   HVB: 5
 max_VC: [1.2,1.2,1.2,1.2]
 hov_percentage: [0.02,0.03,0.04,0.05]
 vot_elasticity: 1
 growth_elasticity: 1
-induction: 1.12
-induction_year: 2032
+induction_LV:
+  2032: 1.12
+induction_HV:
+  2032: 1.1
 min_toll: 0.5
-hourly: True
+hourly: False
 hour_to_period:
     0: "Night"
     1: "Night"
@@ -58,3 +65,37 @@ hour_to_period:
     22: "Night"
     23: "Night"
 ETC_discount: 0.15
+ml_cap_increase: [1.0, 1.0, 1.10, 1.25]
+gpl_cap_increase: [1.0, 1.0, 1.05, 1.10]
+peak_factor: 1
+capture_factor_default: 0.9
+capture_factor_low: 1
+max_capture_cap_numerator: 0.357
+night_max_capture_numerator: 0.15
+night_min_capture: 0.10
+late_capture_cap:
+  years: [2040, 2050]
+  vc_slope: 0.1
+  vc_intercept: 0.2
+bonus_peak_base: 2.5
+bonus_offpeak_base: 1.6
+bonus_peak_low: 1.5
+bonus_offpeak_low: 1
+bonus_year_multiplier_2040: 1.05
+bonus_year_multiplier_2050_plus: 1.2
+toll_mult_medium_a: 3
+toll_mult_medium_b: 4
+toll_mult_heavy_a_peak: 8
+toll_mult_heavy_a_offpeak: 6
+toll_mult_heavy_b: 3
+annualization_factor: 296
+traffic_annualization_factor: 310
+bonus_per_mile:
+  Night: 0
+  AM-Early: 0
+  AM-Peak: 0
+  AM-Shoulder: 0
+  MD: 0
+  PM-Shoulder: 0
+  PM-Peak: 0
+  PM-Late: 0

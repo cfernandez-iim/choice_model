@@ -18,6 +18,15 @@ BETA_INITIAL = {
     2: [0.715, 0.708, 0.592, 0.708],
 }
 YEARS = [2025, 2032, 2040, 2050]
+_HOUR_TO_PERIOD = {
+    0: "Night", 1: "Night", 2: "Night", 3: "Night", 4: "Night", 5: "Night",
+    6: "AM-Early", 7: "AM-Peak", 8: "AM-Peak", 9: "AM-Shoulder",
+    10: "MD", 11: "MD", 12: "MD", 13: "MD", 14: "MD",
+    15: "PM-Shoulder", 16: "PM-Peak", 17: "PM-Peak", 18: "PM-Peak",
+    19: "PM-Late", 20: "PM-Late", 21: "PM-Late", 22: "Night", 23: "Night",
+}
+SAMPLE_CONFIG = {"hourly": True, "hour_to_period": _HOUR_TO_PERIOD}
+SAMPLE_CONFIG_NON_HOURLY = {"hourly": False, "hour_to_period": _HOUR_TO_PERIOD}
 GROWTH = 1.02
 
 
@@ -152,7 +161,7 @@ class TestInitializeInputs:
     def test_returns_dict_of_dataframes(self):
         path = self._make_workbook(self._sample_sheets())
         try:
-            result = initialize_inputs(path)
+            result = initialize_inputs(path, SAMPLE_CONFIG)
             assert isinstance(result, dict)
             assert all(isinstance(df, pd.DataFrame) for df in result.values())
         finally:
@@ -161,7 +170,7 @@ class TestInitializeInputs:
     def test_expected_keys(self):
         path = self._make_workbook(self._sample_sheets())
         try:
-            result = initialize_inputs(path)
+            result = initialize_inputs(path, SAMPLE_CONFIG)
             assert set(result.keys()) == {
                 "suppression",
                 "measured_speed",
@@ -175,7 +184,7 @@ class TestInitializeInputs:
     def test_supression_sheet_renamed_and_period_column(self):
         path = self._make_workbook(self._sample_sheets())
         try:
-            result = initialize_inputs(path)
+            result = initialize_inputs(path, SAMPLE_CONFIG)
             assert "suppression" in result
             assert "supression" not in result
             assert result["suppression"].columns[0] == "Period"
@@ -183,19 +192,52 @@ class TestInitializeInputs:
         finally:
             os.unlink(path)
 
-    def test_measured_speed_hour_column(self):
+    def test_measured_speed_hour_period_index(self):
         path = self._make_workbook(self._sample_sheets())
         try:
-            result = initialize_inputs(path)
-            assert result["measured_speed"].columns[0] == "Hour"
-            assert result["measured_speed"]["Hour"].tolist() == [0, 1]
+            result = initialize_inputs(path, SAMPLE_CONFIG)
+            ms = result["measured_speed"]
+            # Index should be "<hour><period>" strings; hours 0 and 1 both map to Night.
+            assert ms.index.tolist() == ["0Night", "1Night"]
+            assert ms.index.name == "HourPeriod"
+            # Raw "Hour" column must be gone.
+            assert "Hour" not in ms.columns
+        finally:
+            os.unlink(path)
+
+    def test_measured_speed_non_hourly_aggregates_to_periods(self):
+        # Hours 0 and 1 both map to "Night"; their speed values should be averaged.
+        path = self._make_workbook(self._sample_sheets())
+        try:
+            result = initialize_inputs(path, SAMPLE_CONFIG_NON_HOURLY)
+            ms = result["measured_speed"]
+            assert ms.index.tolist() == ["Night"]
+            assert ms.index.name == "Period"
+            assert "Hour" not in ms.columns
+            # Mean of the two rows in the sample (hours 0 and 1) for each SegDir.
+            sample = self._sample_sheets()["measured_speed"]
+            expected_1nb = (sample.loc[0, "1NB"] + sample.loc[1, "1NB"]) / 2
+            assert ms.loc["Night", "1NB"] == pytest.approx(expected_1nb)
+        finally:
+            os.unlink(path)
+
+    def test_counts_non_hourly_aggregates_to_periods(self):
+        # Sample has only hour column 0, which maps to "Night".
+        path = self._make_workbook(self._sample_sheets())
+        try:
+            result = initialize_inputs(path, SAMPLE_CONFIG_NON_HOURLY)
+            counts = result["counts"]
+            # Meta columns preserved; hour column replaced by period column.
+            assert list(counts.columns[:4]) == ["Segment", "Direction", "Class", "AADT"]
+            assert "Night" in counts.columns
+            assert 0 not in counts.columns
         finally:
             os.unlink(path)
 
     def test_growth_hv_drops_stray_index_column(self):
         path = self._make_workbook(self._sample_sheets())
         try:
-            result = initialize_inputs(path)
+            result = initialize_inputs(path, SAMPLE_CONFIG)
             cols = list(result["growth_HV"].columns)
             assert not any(str(c).startswith("Unnamed") for c in cols)
             assert cols[0] == "SegmentMapped"
@@ -207,7 +249,7 @@ class TestInitializeInputs:
     def test_counts_sheet_unchanged(self):
         path = self._make_workbook(self._sample_sheets())
         try:
-            result = initialize_inputs(path)
+            result = initialize_inputs(path, SAMPLE_CONFIG)
             assert list(result["counts"].columns)[:4] == [
                 "Segment",
                 "Direction",
@@ -219,4 +261,4 @@ class TestInitializeInputs:
 
     def test_missing_file_raises(self):
         with pytest.raises(FileNotFoundError):
-            initialize_inputs("nonexistent_inputs.xlsx")
+            initialize_inputs("nonexistent_inputs.xlsx", SAMPLE_CONFIG)

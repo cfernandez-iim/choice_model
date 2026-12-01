@@ -7,3 +7,4 @@ Requires-Dist: pyyaml
 Requires-Dist: pandas
 Requires-Dist: numpy
 Requires-Dist: scipy
+Requires-Dist: openpyxl

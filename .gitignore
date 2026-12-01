@@ -1,0 +1,12 @@
+# Model run outputs (one folder per run date)
+outputs/*/
+
+# Python
+__pycache__/
+*.pyc
+
+# Secrets and local settings
+.env
+credentials.json
+token.json
+.tmp/
