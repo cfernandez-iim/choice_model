@@ -1,25 +1,159 @@
+"""Toll / capture-rate optimization.
+
+How the problem is solved
+-------------------------
+For every (Period, SegDir, Year) row we look for the Lights toll that maximizes
+managed-lane revenue, where the capture rate of each vehicle class must be
+*consistent* with that toll: the share of drivers whose value of time exceeds the
+toll-per-minute-saved implied by the managed-lane / GP-lane conditions those same
+drivers create.
+
+The old implementation handed all five unknowns (4 capture rates + toll) to a
+general nonlinear solver (trust-constr) with equality constraints, and before that
+with big-M penalties. That is slow (~8 s per row) and can stop at non-converged or
+locally optimal points. This module exploits the structure of the problem instead:
+
+1. **Equilibrium is one-dimensional.** Speeds, times, bonuses and therefore every
+   class's VOT threshold depend on the capture rates only through a single number,
+   the managed-lane PCE (``ml_pce``). So for a fixed toll the 4-D fixed point
+   reduces to the scalar equation
+
+       g(p) = sum_c InScope_c * PCE_c * capture_c(toll, p) - p = 0
+
+   More ML volume -> slower ML / faster GP -> smaller time savings -> higher VOT
+   threshold -> lower capture, so ``g`` is decreasing and has a single root inside
+   ``[sum w_c * MinCapture, sum w_c * MaxCapture]``. It is solved by bisection,
+   vectorized over many tolls at once. Capture rates are projected onto their
+   bounds ``[MinCapture, max_capture]`` -- the bounded equilibrium.
+
+2. **The toll search is one-dimensional.** With capture rates now a function of the
+   toll, revenue is a function of the toll alone. It is evaluated on a dense grid
+   over ``[min_toll, upper limit]`` (catches every local optimum, including the
+   kinks at the MaxToll revenue-sharing bands), and the best grid point is refined
+   with a bounded Brent search between its neighbours. The "ML at least as fast as
+   GP" requirement is a feasibility filter on the toll, not a penalty.
+
+No big-M constants or penalty weights are involved anywhere.
+"""
+
 import logging
 
 import numpy as np
 import pandas as pd
-from scipy.optimize import Bounds, NonlinearConstraint, minimize
-from scipy.stats import lognorm
+from scipy.optimize import minimize_scalar
+from scipy.special import ndtr
 
 logger = logging.getLogger("IIM_model")
 
-_SOLVER_OPTIONS = {
-    "verbose": 0,
-    "maxiter": 10_000,
-    "gtol": 1e-6,
-    "xtol": 1e-6,
-    "barrier_tol": 1e-6,
-    "initial_tr_radius": 1.0,
-    "initial_constr_penalty": 1.0,
-    "sparse_jacobian": True,
-}
+# Vehicle classes the optimizer solves capture rates for, with their config keys.
+_CLASSES = ("Lights", "MediumA", "MediumB", "HeavyA")
+_CLASS_KEYS = ("LV", "MVA", "MVB", "HVA")
+_TOLL_MULT_COLS = (None, "Medium A Mult Toll", "Medium B Mult Toll", "Heavy A Mult Toll")
 
-# check_pce re-solves get_capture with looser tolerances while it steps the toll down.
-_SOLVER_OPTIONS_LOOSE = {**_SOLVER_OPTIONS, "gtol": 1e-4, "xtol": 1e-4, "barrier_tol": 1e-4}
+# Toll search settings.
+_TOLL_GRID_POINTS = 401          # grid resolution of the toll search (per row)
+_TOLL_XTOL = 1e-6                # final toll precision after refinement
+_BISECTION_ITERS = 60            # ml_pce bisection steps (interval shrinks by 2**-60)
+_EQUILIBRIUM_WARN_TOL = 1.0      # PCE gap above which a row is reported as not in equilibrium
+
+# Post-optimization rule: if the ML carries < _MIN_ML_PCE, step the toll down.
+_MIN_ML_PCE = 1000
+_TOLL_STEP = 0.02
+_TOLL_FLOOR = 0.8
+
+
+# ---------------------------------------------------------------------------
+# Corridor physics -- the single implementation of the VOT/capture formula
+# ---------------------------------------------------------------------------
+
+def _corridor_state(ml_pce, toll_lights, row, cap_gp, config):
+    """Corridor conditions for a given managed-lane PCE and Lights toll.
+
+    ``ml_pce`` and ``toll_lights`` may be scalars or broadcastable numpy arrays, so
+    the same code serves the reporting path (one value) and the optimizer (many
+    tolls at once). Returns speeds, times, bonuses, VOT thresholds and the capture
+    rate each class's lognormal VOT distribution implies (``calc_*``).
+
+    This is the only implementation of the formula: the optimizer solves against
+    it and get_vot reports with it, so the reported VOTs match the solved captures.
+    """
+    ml_pce = np.asarray(ml_pce, dtype=float)
+    toll_lights = np.asarray(toll_lights, dtype=float)
+    length = row["Length"]
+
+    gp_pce = np.minimum(row["Corridor PCE"] - ml_pce, row["Max VC"] * cap_gp)
+
+    ml_vc = (ml_pce + row["HOV3"]) / row["Capacity ML"]
+    gp_vc = gp_pce / row["Capacity GP"]
+
+    with np.errstate(divide="ignore", invalid="ignore"):
+        speed_ml = row["Speed ML"] / (1 + row["Alpha ML"] * ml_vc ** row["Beta ML"])
+        speed_gp = row["Speed GP"] / (1 + row["Alpha GP"] * gp_vc ** row["Beta GP"])
+        time_ml = 60 * length / speed_ml
+        time_gp = 60 * length / speed_gp
+    time_savings = time_ml - time_gp
+
+    bonus_rel = 0.7 * 60 * length * ((1 / speed_gp) - (1 / row["Speed GP"]))
+    bonus_aux = row["BonusPeak"] if row["Period"] in ("AM-Peak", "PM-Peak") else row["BonusOffPeak"]
+    bonus_per_mile = config['bonus_per_mile'].get(row["Period"], 0)
+    bonus_seg = (bonus_per_mile + np.where(gp_vc > 0.3, bonus_aux, 0.0) * (gp_vc - ml_vc)) * length
+
+    gp_faster = speed_gp > speed_ml
+    bonus_seg = np.where(gp_faster, 0.0, bonus_seg)
+    bonus_rel = np.where(gp_faster, 0.0, bonus_rel)
+
+    # VOT threshold per unit of toll: $/mile toll -> $/hour of (time saved + bonuses).
+    denom = time_savings - bonus_seg - bonus_rel
+    with np.errstate(divide="ignore", invalid="ignore"):
+        vot_per_toll = -60 * (1 - config['ETC_discount']) * length / denom
+
+    vot_lights = vot_per_toll * toll_lights
+    mu = row["B1"]
+    sigma = row["B2"]
+    state = {
+        "speed_gp": speed_gp, "speed_ml": speed_ml,
+        "time_gp": time_gp, "time_ml": time_ml, "time_savings": time_savings,
+        "bonus_seg": bonus_seg, "bonus_rel": bonus_rel,
+    }
+
+    # Lognormal survival function 1 - F(v) = Phi(-(ln v - ln scale) / sigma), with
+    # scale = exp(mu) * vot_multiplier. No capture at all if the ML offers no
+    # advantage (non-positive Lights VOT threshold).
+    has_value = vot_lights > 0
+    for cls, key, mult_col in zip(_CLASSES, _CLASS_KEYS, _TOLL_MULT_COLS):
+        vot = vot_lights if mult_col is None else vot_lights * row[mult_col]
+        log_scale = mu + np.log(config['vot_multipliers'][key])
+        with np.errstate(divide="ignore", invalid="ignore"):
+            implied = ndtr(-(np.log(np.where(has_value, vot, 1.0)) - log_scale) / sigma)
+        state[f"vot_{cls}"] = vot
+        state[f"calc_{cls}"] = np.where(has_value, implied, 0.0)
+
+    return state
+
+
+def _class_weights(row, config):
+    """PCE each class adds to the managed lane per unit of capture rate."""
+    return np.array([
+        row[f"InScope{cls}"] * config['pce_multipliers'][key]
+        for cls, key in zip(_CLASSES, _CLASS_KEYS)
+    ])
+
+
+def _vot_metrics(capture_lights, capture_medium_a, capture_medium_b, capture_heavy_a, toll_lights, seg_params, row, config):
+    """Corridor state for a given set of capture rates (used for reporting)."""
+    captures = np.array([capture_lights, capture_medium_a, capture_medium_b, capture_heavy_a], dtype=float)
+    ml_pce = float(_class_weights(row, config) @ captures)
+    s = _corridor_state(ml_pce, toll_lights, row, seg_params['Cap_GP'][row['SegDir']], config)
+    return {
+        "speed_gp": float(s["speed_gp"]), "speed_ml": float(s["speed_ml"]),
+        "time_gp": float(s["time_gp"]), "time_ml": float(s["time_ml"]),
+        "time_savings": float(s["time_savings"]),
+        "bonus_seg": float(s["bonus_seg"]), "bonus_rel": float(s["bonus_rel"]),
+        "vot_lights": float(s["vot_Lights"]), "vot_medium_a": float(s["vot_MediumA"]),
+        "vot_medium_b": float(s["vot_MediumB"]), "vot_heavy_a": float(s["vot_HeavyA"]),
+        "calc_lights": float(s["calc_Lights"]), "calc_medium_a": float(s["calc_MediumA"]),
+        "calc_medium_b": float(s["calc_MediumB"]), "calc_heavy_a": float(s["calc_HeavyA"]),
+    }
 
 
 def get_vot(seg_params, row, config):
@@ -34,202 +168,142 @@ def get_vot(seg_params, row, config):
         index=["VOT Lights", "VOT MediumA", "VOT MediumB", "VOT HeavyA", "Speed GP", "Speed ML", "Bonus Seg", "Time ML", "Time GP", "Time Savings", "BonusRel"],
     )
 
-def get_pce(row):
-    pass
 
-def _vot_metrics(capture_lights, capture_medium_a, capture_medium_b, capture_heavy_a, toll_lights, seg_params, row, config):
-    """Shared physics behind get_vot/get_capture/objective_integrated/make_constraint:
-    given a candidate set of capture rates and the Lights toll, derive GP/ML speeds,
-    the reliability/bonus adjustment, the resulting VOT thresholds, and the capture
-    rate each class's VOT distribution implies at that toll. There must be exactly one
-    implementation of this formula -- the optimizer's solved capture rates are only
-    correct if get_vot reports them with the same formula used to solve for them.
+# ---------------------------------------------------------------------------
+# Step 1: capture-rate equilibrium for given toll(s)
+# ---------------------------------------------------------------------------
+
+def solve_equilibrium(tolls, row, cap_gp, config, cap_lo, cap_hi):
+    """Bounded capture-rate equilibrium for one or many Lights tolls.
+
+    Finds, for each toll, the managed-lane PCE ``p`` at which the PCE generated by
+    the implied capture rates (clipped to ``[cap_lo, cap_hi]``) equals ``p``. The
+    gap ``g(p)`` is decreasing in ``p`` and has opposite signs at the ends of the
+    feasible range, so bisection always converges.
+
+    Returns a dict with arrays (one entry per toll): ``captures`` (4 x n),
+    ``ml_pce``, ``gap`` (equilibrium residual, in PCE), ``speed_ml``, ``speed_gp``.
     """
-    toll_medium_a = toll_lights * row['Medium A Mult Toll']
-    toll_medium_b = toll_lights * row['Medium B Mult Toll']
-    toll_heavy_a = toll_lights * row['Heavy A Mult Toll']
+    tolls = np.atleast_1d(np.asarray(tolls, dtype=float))
+    cap_hi = max(cap_hi, cap_lo)
+    w = _class_weights(row, config)[:, None]
 
-    ml_pce = (
-        row["InScopeLights"] * config['pce_multipliers']['LV'] * capture_lights +
-        row["InScopeMediumA"] * config['pce_multipliers']['MVA'] * capture_medium_a +
-        row["InScopeMediumB"] * config['pce_multipliers']['MVB'] * capture_medium_b +
-        row["InScopeHeavyA"] * config['pce_multipliers']['HVA'] * capture_heavy_a
-    )
+    def supply(p):
+        s = _corridor_state(p, tolls, row, cap_gp, config)
+        implied = np.stack([np.broadcast_to(s[f"calc_{c}"], tolls.shape) for c in _CLASSES])
+        captures = np.clip(np.nan_to_num(implied, nan=cap_lo), cap_lo, cap_hi)
+        return captures, (w * captures).sum(axis=0), s
 
-    gp_pce = np.min(np.array([row["Corridor PCE"] - ml_pce, row["Max VC"] * seg_params['Cap_GP'][row['SegDir']]]))
+    lo = np.full(tolls.shape, w.sum() * cap_lo)
+    hi = np.full(tolls.shape, w.sum() * cap_hi)
+    for _ in range(_BISECTION_ITERS):
+        mid = 0.5 * (lo + hi)
+        _, generated, _ = supply(mid)
+        too_low = generated > mid           # g(mid) > 0 -> root is above mid
+        lo = np.where(too_low, mid, lo)
+        hi = np.where(too_low, hi, mid)
 
-    speed_ml = row["Speed ML"] / (1 + row["Alpha ML"] * (((ml_pce + row["HOV3"]) / row["Capacity ML"]) ** row["Beta ML"]))
-    time_ml = 60 * row["Length"] / speed_ml
-
-    speed_gp = row["Speed GP"] / (1 + row["Alpha GP"] * ((gp_pce / row["Capacity GP"]) ** row["Beta GP"]))
-    time_gp = 60 * row["Length"] / speed_gp
-
-    time_savings = time_ml - time_gp
-
-    gp_vc = gp_pce / row["Capacity GP"]
-    ml_vc = (ml_pce + row["HOV3"]) / row["Capacity ML"]
-
-    bonus_rel = 0.7 * 60 * row["Length"] * ((1 / speed_gp) - (1 / row["Speed GP"]))
-    bonus_aux = row["BonusPeak"] if row["Period"] in ("AM-Peak", "PM-Peak") else row["BonusOffPeak"]
-    bonus_per_mile = config['bonus_per_mile'].get(row["Period"], 0)
-    bonus_seg = (bonus_per_mile + (bonus_aux if gp_vc > 0.3 else 0) * (gp_vc - ml_vc)) * row["Length"]
-
-    if speed_gp > speed_ml:
-        bonus_seg = 0
-        bonus_rel = 0
-
-    etc = 1 - config['ETC_discount']
-    denom = time_savings - bonus_seg - bonus_rel
-    vot_lights = -60 * etc * row["Length"] * toll_lights / denom
-    vot_medium_a = -60 * etc * row["Length"] * toll_medium_a / denom
-    vot_medium_b = -60 * etc * row["Length"] * toll_medium_b / denom
-    vot_heavy_a = -60 * etc * row["Length"] * toll_heavy_a / denom
-
-    if vot_lights > 0:
-        calc_lights, calc_medium_a, calc_medium_b, calc_heavy_a = _implied_capture_rates(
-            vot_lights, vot_medium_a, vot_medium_b, vot_heavy_a, row, config
-        )
-    else:
-        calc_lights = calc_medium_a = calc_medium_b = calc_heavy_a = 0
-
+    # Evaluate at the upper end of the bracket. Where g is continuous this is the
+    # root to ~1e-15. Where the model is discontinuous (e.g. the bonus switching
+    # off as GP V/C drops below 0.3) supply can jump over the diagonal so that no
+    # equilibrium exists; `hi` then always picks the conservative, low-capture side
+    # of the jump, and `gap` reports the size of the jump.
+    p = hi
+    captures, generated, s = supply(p)
+    # Report the PCE the final capture rates actually generate, so captures and
+    # ml_pce are mutually consistent downstream.
     return {
-        "speed_gp": speed_gp, "speed_ml": speed_ml,
-        "time_gp": time_gp, "time_ml": time_ml, "time_savings": time_savings,
-        "bonus_seg": bonus_seg, "bonus_rel": bonus_rel,
-        "vot_lights": vot_lights, "vot_medium_a": vot_medium_a, "vot_medium_b": vot_medium_b, "vot_heavy_a": vot_heavy_a,
-        "calc_lights": calc_lights, "calc_medium_a": calc_medium_a, "calc_medium_b": calc_medium_b, "calc_heavy_a": calc_heavy_a,
+        "captures": captures,
+        "ml_pce": generated,
+        "gap": generated - p,
+        "speed_ml": np.broadcast_to(s["speed_ml"], tolls.shape),
+        "speed_gp": np.broadcast_to(s["speed_gp"], tolls.shape),
     }
 
 
-def _implied_capture_rates(vot_lights, vot_medium_a, vot_medium_b, vot_heavy_a, row, config):
-    """Capture rate implied for each class by its lognormal value-of-time distribution."""
-    mu = row["B1"]
-    std_dev = row["B2"]
+# ---------------------------------------------------------------------------
+# Step 2: revenue-maximizing toll
+# ---------------------------------------------------------------------------
 
-    dist_lights = lognorm(s=std_dev, scale=np.exp(mu))
-    dist_medium_a = lognorm(s=std_dev, scale=np.exp(mu) * config['vot_multipliers']['MVA'])
-    dist_medium_b = lognorm(s=std_dev, scale=np.exp(mu) * config['vot_multipliers']['MVB'])
-    dist_heavy_a = lognorm(s=std_dev, scale=np.exp(mu) * config['vot_multipliers']['HVA'])
+def _revenue(tolls, captures, row):
+    """Revenue objective (per hour, per segment) for the given tolls and captures.
 
-    return (
-        1 - dist_lights.cdf(vot_lights),
-        1 - dist_medium_a.cdf(vot_medium_a),
-        1 - dist_medium_b.cdf(vot_medium_b),
-        1 - dist_heavy_a.cdf(vot_heavy_a),
-    )
-
-
-def get_capture(x, toll, seg_params, row, config, M):
-    """Objective used to solve capture rates for a fixed toll: RMS convergence error
-    between the assumed capture rates `x` and the rates implied by the lognormal VOT
-    distribution at that toll. `M` is accepted only for call-signature parity with
-    objective_integrated -- it is not used here.
+    Toll up to MaxToll counts in full; above it, only the developer's share of each
+    revenue band counts (50% / 25% / 10% between 1x-1.5x / 1.5x-2x / >2x MaxToll),
+    except in 2025 and 2032 where the excess counts for nothing.
     """
-    capture_lights, capture_medium_a, capture_medium_b, capture_heavy_a = x
-
-    m = _vot_metrics(
-        capture_lights, capture_medium_a, capture_medium_b, capture_heavy_a, toll, seg_params, row, config
-    )
-
-    convergence = np.array([
-        m["calc_lights"] - capture_lights,
-        m["calc_medium_a"] - capture_medium_a,
-        m["calc_medium_b"] - capture_medium_b,
-        m["calc_heavy_a"] - capture_heavy_a,
-    ])
-
-    obj = np.sqrt(np.sum(convergence ** 2)) / 2
-
-    return np.nan_to_num(obj, nan=1e9, posinf=1e9, neginf=-1e9)
-
-
-def objective_integrated(x, seg_params, row, config, M):
-    """Objective used to jointly solve capture rates and the base toll (non-Night
-    periods): maximize toll revenue from captured vehicles. Once the toll climbs above
-    MaxToll (for years other than the first two model years), a step premium is added
-    to the per-vehicle share. Capture-rate convergence and the GP/ML speed ordering are
-    NOT penalized here -- they're enforced as hard constraints, see
-    objective_integrated_constraints.
-    """
-    capture_lights, capture_medium_a, capture_medium_b, capture_heavy_a, toll_lights = x
-
-    m = _vot_metrics(
-        capture_lights, capture_medium_a, capture_medium_b, capture_heavy_a, toll_lights, seg_params, row, config
-    )
+    tolls = np.asarray(tolls, dtype=float)
+    max_toll = row["MaxToll"]
 
     if row["Year"] not in (2025, 2032):
         share_coef = (
-            0.1 * max(0, toll_lights - 2 * row["MaxToll"])
-            + 0.25 * max(0, min(toll_lights - 1.5 * row["MaxToll"], 0.5 * row["MaxToll"]))
-            + 0.5 * max(0, min(toll_lights - row["MaxToll"], 0.5 * row["MaxToll"]))
+            0.1 * np.maximum(0, tolls - 2 * max_toll)
+            + 0.25 * np.maximum(0, np.minimum(tolls - 1.5 * max_toll, 0.5 * max_toll))
+            + 0.5 * np.maximum(0, np.minimum(tolls - max_toll, 0.5 * max_toll))
         )
     else:
-        share_coef = 0
+        share_coef = 0.0
 
-    toll_base = min(toll_lights, row["MaxToll"])
-    share_lights = toll_base + share_coef
-    share_medium_a = share_lights * row['Medium A Mult Toll']
-    share_medium_b = share_lights * row['Medium B Mult Toll']
-    share_heavy_a = share_lights * row['Heavy A Mult Toll']
-
-    obj = (
-        - share_lights * m["calc_lights"] * row["Length"] * row["InScopeLights"]
-        - share_medium_a * m["calc_medium_a"] * row["Length"] * row["InScopeMediumA"]
-        - share_medium_b * m["calc_medium_b"] * row["Length"] * row["InScopeMediumB"]
-        - share_heavy_a * m["calc_heavy_a"] * row["Length"] * row["InScopeHeavyA"]
-    )
-
-    return np.nan_to_num(obj, nan=1e9, posinf=1e9, neginf=1e9)
+    share_lights = np.minimum(tolls, max_toll) + share_coef
+    revenue = 0.0
+    for i, (cls, mult_col) in enumerate(zip(_CLASSES, _TOLL_MULT_COLS)):
+        mult = 1.0 if mult_col is None else row[mult_col]
+        revenue = revenue + share_lights * mult * captures[i] * row["Length"] * row[f"InScope{cls}"]
+    return revenue
 
 
-def objective_integrated_constraints(x, seg_params, row, config):
-    """Equality-constrains each class's capture rate to match what its VOT
-    distribution implies at the candidate toll, and keeps the managed lane at least as
-    fast as the general-purpose lanes (speed_gap >= 0), replacing the old M-scaled
-    penalty approach with proper optimizer constraints.
+def maximize_revenue(row, cap_gp, config, toll_lo, toll_hi, cap_lo, cap_hi):
+    """Revenue-maximizing Lights toll in ``[toll_lo, toll_hi]`` subject to the
+    capture-rate equilibrium and to the ML being at least as fast as the GP lanes.
+
+    Returns ``(toll, captures, converged)``.
     """
-    capture_lights, capture_medium_a, capture_medium_b, capture_heavy_a, toll_lights = x
+    toll_hi = max(toll_hi, toll_lo)
 
-    m = _vot_metrics(
-        capture_lights, capture_medium_a, capture_medium_b, capture_heavy_a, toll_lights, seg_params, row, config
-    )
+    grid = np.linspace(toll_lo, toll_hi, _TOLL_GRID_POINTS) if toll_hi > toll_lo else np.array([toll_lo])
+    eq = solve_equilibrium(grid, row, cap_gp, config, cap_lo, cap_hi)
+    revenue = _revenue(grid, eq["captures"], row)
+    feasible = (eq["speed_ml"] >= eq["speed_gp"]) & np.isfinite(revenue)
 
-    convergence_lights = m["calc_lights"] - capture_lights
-    convergence_medium_a = m["calc_medium_a"] - capture_medium_a
-    convergence_medium_b = m["calc_medium_b"] - capture_medium_b
-    convergence_heavy_a = m["calc_heavy_a"] - capture_heavy_a
-    speed_gap = m["speed_ml"] - m["speed_gp"]
+    if not feasible.any():
+        # No toll keeps the ML faster than GP: take the toll closest to doing so.
+        i = int(np.nanargmax(eq["speed_ml"] - eq["speed_gp"]))
+        return grid[i], eq["captures"][:, i], False
 
-    return np.nan_to_num(
-        [convergence_lights, convergence_medium_a, convergence_medium_b, convergence_heavy_a, speed_gap],
-        nan=0.0, posinf=1e9, neginf=-1e9,
-    )
+    i = int(np.argmax(np.where(feasible, revenue, -np.inf)))
+    best_toll, best_captures, best_rev = grid[i], eq["captures"][:, i], revenue[i]
 
+    # Refine between the neighbouring grid points (revenue is piecewise smooth, so
+    # a bounded Brent search there converges to the true optimum).
+    if len(grid) > 1:
+        a, b = grid[max(i - 1, 0)], grid[min(i + 1, len(grid) - 1)]
+
+        def neg_revenue(t):
+            e = solve_equilibrium(t, row, cap_gp, config, cap_lo, cap_hi)
+            if e["speed_ml"][0] < e["speed_gp"][0]:
+                return np.inf
+            return -float(_revenue(t, e["captures"], row)[0])
+
+        res = minimize_scalar(neg_revenue, bounds=(a, b), method="bounded", options={"xatol": _TOLL_XTOL})
+        if np.isfinite(res.fun) and -res.fun > best_rev:
+            best_toll = float(res.x)
+            best_captures = solve_equilibrium(best_toll, row, cap_gp, config, cap_lo, cap_hi)["captures"][:, 0]
+
+    return best_toll, best_captures, True
+
+
+# ---------------------------------------------------------------------------
+# Business rules around the optimum
+# ---------------------------------------------------------------------------
 
 def make_constraint(row, toll, seg_params, config):
-    """Upper bound for the toll search range: a relaxed cap when the managed lane is
-    already congested (low speed or high density) at the given toll, otherwise the
-    configured soft cap.
+    """Upper bound for the toll search range: a relaxed cap (2x MaxToll) when the
+    managed lane is already congested (speed < 55 or > 1500 PCE/lane) at the given
+    toll, otherwise the configured soft cap.
     """
-    M = 10_000_000
-
-    capture_first_guess = row["MaxCapture"]
-    bounds = Bounds(lb=[row["MinCapture"]] * 4, ub=[row["MaxCapture"]] * 4)
-    x0 = [capture_first_guess * 0.5] * 4
-
-    result = minimize(
-        get_capture,
-        x0,
-        method='trust-constr',
-        args=(toll, seg_params, row, config, M),
-        bounds=bounds,
-        options=_SOLVER_OPTIONS,
-    )
-
-    if not result.success:
-        capture_lights = capture_medium_a = capture_medium_b = capture_heavy_a = row["MaxCapture"]
-    else:
-        capture_lights, capture_medium_a, capture_medium_b, capture_heavy_a = result.x
+    cap_gp = seg_params.loc[row["SegDir"], "Cap_GP"]
+    eq = solve_equilibrium(toll, row, cap_gp, config, row["MinCapture"], row["MaxCapture"])
+    capture_lights, capture_medium_a, capture_medium_b, capture_heavy_a = eq["captures"][:, 0]
 
     inscope_fraction = seg_params.loc[row["SegDir"], 'Inscope']
     ml_pce = inscope_fraction * (
@@ -243,153 +317,82 @@ def make_constraint(row, toll, seg_params, config):
     speed_ml = np.nan_to_num(speed_ml, nan=1e6, posinf=1e6, neginf=-1e6)
 
     if (speed_ml < 55) or (ml_pce / seg_params.loc[row["SegDir"], 'Lanes_ML'] > 1500):
-        limit = row["MaxToll"] * 2
-    else:
-        limit = row["Soft Cap"]
-
-    return limit
+        return row["MaxToll"] * 2
+    return row["Soft Cap"]
 
 
-def check_pce(row, x, max_capture, seg_params, config):
-    """Post-optimization safety valve: if the managed lane ends up carrying very
-    little PCE volume while the toll is still above the floor (0.8), step the toll
-    down by 0.02 and re-solve capture rates, repeating until the lane fills up or the
-    toll floor is hit.
+def check_pce(row, toll, captures, cap_gp, config, cap_lo, cap_hi):
+    """Post-optimization safety valve: if the managed lane carries less than
+    _MIN_ML_PCE while the toll is above _TOLL_FLOOR, step the toll down in
+    _TOLL_STEP increments (re-solving the equilibrium each time) until the lane
+    fills up or the floor is reached. All candidate tolls are solved at once.
     """
-    capture_lights, capture_medium_a, capture_medium_b, capture_heavy_a, toll_lights = x
+    ml_pce = float(_class_weights(row, config) @ captures)
+    if ml_pce >= _MIN_ML_PCE or toll <= _TOLL_FLOOR:
+        return toll, captures
 
-    ml_pce = (
-        row["InScopeLights"] * config['pce_multipliers']['LV'] * capture_lights +
-        row["InScopeMediumA"] * config['pce_multipliers']['MVA'] * capture_medium_a +
-        row["InScopeMediumB"] * config['pce_multipliers']['MVB'] * capture_medium_b +
-        row["InScopeHeavyA"] * config['pce_multipliers']['HVA'] * capture_heavy_a
-    )
+    n_steps = int(np.ceil((toll - _TOLL_FLOOR) / _TOLL_STEP - 1e-9))
+    candidates = np.maximum(toll - _TOLL_STEP * np.arange(1, n_steps + 1), _TOLL_FLOOR)
+    eq = solve_equilibrium(candidates, row, cap_gp, config, cap_lo, cap_hi)
 
-    M = 10_000_000
+    filled = np.nonzero(eq["ml_pce"] >= _MIN_ML_PCE)[0]
+    i = int(filled[0]) if filled.size else len(candidates) - 1
+    return float(candidates[i]), eq["captures"][:, i]
 
-    while ml_pce < 1000 and toll_lights > 0.8:
-        toll_lights -= 0.02
-        if toll_lights < 0.8:
-            toll_lights = 0.8
 
-        capture_first_guess = max_capture
-        bounds = Bounds(lb=[row["MinCapture"]] * 4, ub=[max_capture] * 4)
-        x0 = [capture_first_guess * 0.5] * 4
-
-        result = minimize(
-            get_capture, x0, method="trust-constr",
-            args=(toll_lights, seg_params, row, config, M), bounds=bounds, options=_SOLVER_OPTIONS_LOOSE,
-        )
-
-        if not result.success:
-            capture_lights = capture_medium_a = capture_medium_b = capture_heavy_a = row["MinCapture"]
-        else:
-            capture_lights, capture_medium_a, capture_medium_b, capture_heavy_a = result.x
-
-        ml_pce = (
-            row["InScopeLights"] * config['pce_multipliers']['LV'] * capture_lights +
-            row["InScopeMediumA"] * config['pce_multipliers']['MVA'] * capture_medium_a +
-            row["InScopeMediumB"] * config['pce_multipliers']['MVB'] * capture_medium_b +
-            row["InScopeHeavyA"] * config['pce_multipliers']['HVA'] * capture_heavy_a
-        )
-
-    return capture_lights, capture_medium_a, capture_medium_b, capture_heavy_a, toll_lights
-
+# ---------------------------------------------------------------------------
+# Per-row driver and full-model loop
+# ---------------------------------------------------------------------------
 
 def optimize_row_integrated(row, config, seg_params, prev):
     """Solve capture rates (and, outside the Night period, the base toll) for one
     (Period, SegDir, Year) row.
 
     `prev` carries the previously solved row for the SAME (Period, SegDir) corridor
-    at the closest earlier year (or None for that corridor's first year). The caller
-    (`optimize_toll`) walks each corridor in year order and passes this in directly,
-    so this function never needs to search the model dataframe for it -- that
-    per-row full-dataframe scan (against the old `first_model_df` global) is what
-    made the original implementation effectively quadratic in the number of rows.
+    at the closest earlier year (or None for that corridor's first year): its toll
+    becomes this year's minimum toll, and its ML share caps this year's capture.
     """
-    M = 10_000_000
-
-    capture_first_guess = row["MaxCapture"]
+    cap_gp = seg_params.loc[row["SegDir"], "Cap_GP"]
+    cap_lo = row["MinCapture"]
 
     if prev is None:
-        cap_constraint = make_constraint(row, row["Soft Cap"], seg_params, config)
         min_toll = row["MinToll"]
         max_capture = row["MaxCapture"]
+        toll_limit = make_constraint(row, row["Soft Cap"], seg_params, config)
     else:
-        toll_aux = prev["TollLights"]
-        capture_aux = prev["CaptureLights"]
-        highway_aux = prev["Corridor PCE"]
-
-        max_capture = min((1 - highway_aux * (1 - capture_aux) / row["Corridor PCE"]) * 0.98, row["MaxCapture"])
-        min_toll = toll_aux
-
-        cap_constraint = (
+        max_capture = min(
+            (1 - prev["Corridor PCE"] * (1 - prev["CaptureLights"]) / row["Corridor PCE"]) * 0.98,
+            row["MaxCapture"],
+        )
+        min_toll = prev["TollLights"]
+        toll_limit = (
             make_constraint(row, row["Soft Cap"], seg_params, config)
-            if toll_aux <= row["Soft Cap"]
+            if prev["TollLights"] <= row["Soft Cap"]
             else row["MaxToll"] * 2
         )
 
     if row["Period"] == "Night":
         toll = row["MinToll"]
-
-        bounds = Bounds(lb=[row["MinCapture"]] * 4, ub=[max_capture] * 4)
-        x0 = [capture_first_guess * 0.5] * 4
-
-        result = minimize(
-            get_capture, x0, method="trust-constr",
-            args=(toll, seg_params, row, config, M), bounds=bounds, options=_SOLVER_OPTIONS,
-        )
-
-        x_opt = np.minimum(bounds.ub, np.maximum(bounds.lb, result.x))
-        if not result.success:
-            logger.warning(
-                "Night capture optimization did not converge for %s/%s/%s: %s",
-                row["SegDir"], row["Period"], row["Year"], x_opt,
-            )
-
-        capture_lights, capture_medium_a, capture_medium_b, capture_heavy_a = x_opt
-
+        captures = solve_equilibrium(toll, row, cap_gp, config, cap_lo, max_capture)["captures"][:, 0]
     else:
-        bounds = Bounds(
-            lb=[row["MinCapture"], row["MinCapture"], row["MinCapture"], row["MinCapture"], min_toll],
-            ub=[max_capture, max_capture, max_capture, max_capture, cap_constraint],
-        )
-        x0 = [
-            capture_first_guess * 0.5, capture_first_guess * 0.5,
-            capture_first_guess * 0.5, capture_first_guess * 0.5,
-            (cap_constraint + min_toll) / 2,
-        ]
-
-        nlc = NonlinearConstraint(
-            lambda x: objective_integrated_constraints(x, seg_params, row, config),
-            lb=[0, 0, 0, 0, 0],
-            ub=[0, 0, 0, 0, np.inf],
-        )
-
-        result = minimize(
-            objective_integrated, x0, method="trust-constr",
-            args=(seg_params, row, config, M), bounds=bounds, constraints=[nlc], options=_SOLVER_OPTIONS,
-        )
-
-        if not result.success:
-            x0_retry = np.clip(result.x, bounds.lb, bounds.ub)
-            result = minimize(
-                objective_integrated, x0_retry, method="trust-constr",
-                args=(seg_params, row, config, M), bounds=bounds, constraints=[nlc], options={"maxiter": 200_000},
-            )
-
-        x_opt = np.minimum(bounds.ub, np.maximum(bounds.lb, result.x))
-        if not result.success:
+        toll, captures, feasible = maximize_revenue(row, cap_gp, config, min_toll, toll_limit, cap_lo, max_capture)
+        if not feasible:
             logger.warning(
-                "Toll optimization did not converge for %s/%s/%s: %s",
-                row["SegDir"], row["Period"], row["Year"], x_opt,
+                "No toll in [%.3f, %.3f] keeps the ML faster than GP for %s/%s/%s; using toll %.3f",
+                min_toll, toll_limit, row["SegDir"], row["Period"], row["Year"], toll,
             )
+        toll, captures = check_pce(row, toll, captures, cap_gp, config, cap_lo, max_capture)
 
-        capture_lights, capture_medium_a, capture_medium_b, capture_heavy_a, toll = check_pce(
-            row, x_opt, max_capture, seg_params, config
+    gap = solve_equilibrium(toll, row, cap_gp, config, cap_lo, max_capture)["gap"][0]
+    if abs(gap) > _EQUILIBRIUM_WARN_TOL:
+        logger.warning(
+            "No capture equilibrium for %s/%s/%s at toll %.3f: capture jumps across a model "
+            "discontinuity (PCE gap %.1f); using the low-capture side",
+            row["SegDir"], row["Period"], row["Year"], toll, gap,
         )
 
-    return capture_lights, capture_medium_a, capture_medium_b, capture_heavy_a, toll
+    capture_lights, capture_medium_a, capture_medium_b, capture_heavy_a = (float(c) for c in captures)
+    return capture_lights, capture_medium_a, capture_medium_b, capture_heavy_a, float(toll)
 
 
 def optimize_toll(df: pd.DataFrame, config: dict, seg_params: pd.DataFrame) -> pd.DataFrame:
@@ -401,7 +404,7 @@ def optimize_toll(df: pd.DataFrame, config: dict, seg_params: pd.DataFrame) -> p
 
     Rows are grouped by corridor (Period, SegDir) and walked in Year order so each
     row can reuse the previously solved year's result for the SAME corridor (see
-    optimize_row_integrated) instead of re-scanning the whole dataframe every call.
+    optimize_row_integrated).
     """
     df = df.copy()
 
@@ -420,6 +423,8 @@ def optimize_toll(df: pd.DataFrame, config: dict, seg_params: pd.DataFrame) -> p
     for _key, group in df.sort_values("Year").groupby(["Period", "SegDir"], sort=False):
         prev = None
         for idx, row in group.iterrows():
+            # Plain dict: scalar lookups are ~10x faster than on a pandas Series.
+            row = row.to_dict()
             capture_lights, capture_medium_a, capture_medium_b, capture_heavy_a, toll = optimize_row_integrated(
                 row, config, seg_params, prev
             )
